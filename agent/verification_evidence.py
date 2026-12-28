@@ -1037,13 +1037,18 @@ class _Freshness:
     reverting, needs no second run). When the current content cannot be identified such a row is
     stale: nothing shows the bytes are still the ones it checked. Rows without a revision
     (non-git workspaces, older rows, content unidentifiable when recorded) keep the edit-time
-    rule: evidence older than the latest recorded edit is stale. The current revision and the
-    coverage probe run at most once, and only when a row can use them.
+    rule: evidence older than the latest recorded edit is stale. That edit time only covers what
+    happened since the session's latest record (``floor_id``), which reset it, so a row without a
+    revision recorded before that is stale too: the newer record may already show the content
+    changed (a revision that no longer matches, or a pass its own command rewrote). The current
+    revision and the coverage probe run at most once, and only when a row can use them.
 
     ``edited_paths`` is ``None`` when the recorded edits are not all listed."""
 
-    def __init__(self, root: str, last_edit_at: str | None, edited_paths: Optional[list[str]]):
+    def __init__(self, root: str, last_edit_at: str | None, edited_paths: Optional[list[str]],
+                 floor_id: Optional[int] = None):
         self._root, self._last_edit_at, self._changed_paths = root, last_edit_at, edited_paths
+        self._floor_id = floor_id
         self._current: tuple[Optional[str]] | None = None
         self._covers: bool | None = None
 
@@ -1063,7 +1068,7 @@ class _Freshness:
             current = self.current()
             return (current is not None and event["revision"] == current
                     and (not edited_after or self._edits_covered()))
-        return not edited_after
+        return not edited_after and (self._floor_id is None or event["id"] >= self._floor_id)
 
 
 def verification_status(*, session_id: str | None, cwd: str | Path | None) -> dict[str, Any]:
@@ -1096,7 +1101,8 @@ def verification_status(*, session_id: str | None, cwd: str | Path | None) -> di
     listed = _parse_changed_paths(state["changed_paths_json"])
     changed_paths = listed or []
     # git runs outside the ledger lock: other sessions keep recording while this one hashes.
-    freshness = _Freshness(root, state["last_edit_at"], None if state["uncovered_edit"] else listed)
+    freshness = _Freshness(root, state["last_edit_at"], None if state["uncovered_edit"] else listed,
+                           state["last_event_id"])
     stale = event is not None and not freshness.fresh(event)
     if event is None or stale:
         shared = next((row for row in shared_rows if freshness.fresh(row)), None)

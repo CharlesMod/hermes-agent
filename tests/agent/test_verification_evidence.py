@@ -881,6 +881,47 @@ def test_submodule_ignore_settings_cannot_hide_a_changed_submodule(tmp_path, mon
     assert _status(root) == "passed"
 
 
+def _legacy_verify_receipt(root: Path, tmp_path: Path) -> None:
+    """A passing ``hermes verify`` from another session as an older writer stored it: no revision."""
+    record_verify_run(root=root, session_id="other", ok=True, output="old green")
+    with sqlite3.connect(tmp_path / ".hermes" / "verification_evidence.db") as conn:
+        conn.execute("UPDATE verification_events SET revision = NULL WHERE kind = 'verify'")
+        conn.commit()
+
+
+@pytest.mark.parametrize("how", ["terminal_edit", "rewritten_by_its_own_command"])
+def test_older_receipt_without_revision_cannot_outvote_a_newer_record(tmp_path, monkeypatch, how):
+    """Recording a check resets the edit time, so it says nothing about a revision-less receipt from
+    before that check: the newer record's own revision (or rewrite) shows the content moved."""
+    root = _git_python_project(tmp_path, monkeypatch)
+    app = root / "app.py"
+    _legacy_verify_receipt(root, tmp_path)
+    if how == "terminal_edit":
+        _passing_check(root)
+        app.write_text("VALUE = 2\n")
+    else:
+        command = "pytest && sed -i s/1/2/ app.py"
+        baseline = terminal_check_baseline(command=command, cwd=root)
+        app.write_text("VALUE = 2\n")
+        record_terminal_result(command=command, cwd=root, session_id="s", exit_code=0, output="ok",
+                               baseline=baseline)
+    state = verification_status(session_id="s", cwd=root)
+    assert state["status"] == "stale" and state["evidence"]["kind"] == "test"
+
+    # Controls: a revision-backed receipt is judged by content whatever its age, and a revision-less
+    # receipt newer than everything this session recorded keeps the edit-time rule.
+    app.write_text("VALUE = 1\n")
+    record_verify_run(root=root, session_id="other", ok=True, output="green")
+    app.write_text("VALUE = 2\n")
+    record_terminal_result(command="pytest", cwd=root, session_id="s", exit_code=1, output="1 failed")
+    app.write_text("VALUE = 1\n")
+    state = verification_status(session_id="s", cwd=root)
+    assert state["status"] == "passed" and state["evidence"]["kind"] == "verify"
+    _legacy_verify_receipt(root, tmp_path)
+    app.write_text("VALUE = 3\n")  # no revision to compare: an older writer's rule, as before
+    assert verification_status(session_id="s", cwd=root)["status"] == "passed"
+
+
 def test_recording_expires_old_edit_only_state(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     monkeypatch.setenv("HERMES_HOME", str(home))
