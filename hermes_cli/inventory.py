@@ -801,11 +801,22 @@ def _filter_explicit_provider_rows(rows: list[dict], ctx: ConfigContext) -> list
             # deliberate sign-ins that leave no trace in config/env; keep the rows discovery accepted.
             (slug == "anthropic" and _anthropic_oauth_credentials_present())
             or _external_process_signed_in(slug)
+            or _provider_has_owned_secret(slug)
             or is_provider_explicitly_configured(slug)
         )
 
     return [row for row in rows
             if (slug := str(row.get("slug", "")).strip().lower()) and _is_explicit(row, slug)]
+
+
+def _provider_has_owned_secret(slug: str) -> bool:
+    """True when a registered plugin ProviderProfile resolves its own credential (e.g. loopback Hive)."""
+    try:
+        from providers import get_provider_profile
+        profile = get_provider_profile(slug)
+        return profile is not None and profile.resolve_api_key_secret() is not None
+    except Exception:
+        return False
 
 
 def _external_process_signed_in(slug: str) -> bool:

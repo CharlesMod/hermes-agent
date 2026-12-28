@@ -883,6 +883,16 @@ def _overlay_has_creds(b: _PickerBuild, pid: str, hermes_slug: str, overlay) -> 
             has_creds = bool(_ext_status.get("logged_in") or _ext_status.get("configured"))
         except Exception as exc:
             logger.debug("External-process check failed for %s: %s", pid, exc)
+    # Provider-owned secret resolution (e.g. local/loopback plugin providers like HiveOS that
+    # override ProviderProfile.resolve_api_key_secret() without requiring an env API key).
+    if not has_creds:
+        try:
+            from providers import get_provider_profile
+            _profile = get_provider_profile(hermes_slug) or get_provider_profile(pid)
+            if _profile is not None and _profile.resolve_api_key_secret() is not None:
+                has_creds = True
+        except Exception as exc:
+            logger.debug("Provider-owned secret check failed for %s: %s", pid, exc)
     # Auth store / credential pool cover OAuth providers AND api_key providers that also support
     # OAuth (anthropic via Claude Code credential files).
     has_creds = has_creds or _auth_store_has_provider(pid, hermes_slug)
@@ -979,6 +989,14 @@ def _lap_canonical_rows(b: _PickerBuild) -> None:
                 has_creds = bool(get_external_process_provider_status(cp.slug).get("configured"))
             except Exception as exc:
                 logger.debug("External-process check failed for %s: %s", cp.slug, exc)
+        if not has_creds:
+            try:
+                from providers import get_provider_profile
+                _profile = get_provider_profile(cp.slug)
+                if _profile is not None and _profile.resolve_api_key_secret() is not None:
+                    has_creds = True
+            except Exception as exc:
+                logger.debug("Provider-owned secret check failed for %s: %s", cp.slug, exc)
         if not has_creds:
             continue
         if _is_aws_sdk(cp_config):
