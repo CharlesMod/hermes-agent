@@ -1249,6 +1249,17 @@ def _resolve_continue_arg(args, *, use_tui: bool) -> None:
     if continue_val and not getattr(args, "resume", None):
         if isinstance(continue_val, str):
             resolved = _resolve_session_by_name_or_id(continue_val)
+            if not resolved:
+                try:
+                    from hermes_cli.session_picker import find_sessions_by_query
+
+                    matches = find_sessions_by_query(
+                        continue_val, workspace_key=_resolve_workspace_key() or "", limit=5
+                    )
+                    if matches:
+                        resolved = matches[0].session_id
+                except Exception:
+                    pass
             if resolved:
                 args.resume = resolved
             elif getattr(args, "create_if_missing", False):
@@ -1274,15 +1285,15 @@ def _resolve_continue_arg(args, *, use_tui: bool) -> None:
             else:
                 print(f"No session found matching '{continue_val}'.", file=sys.stderr)
                 print(
-                    "Use 'hermes sessions list' to see available sessions, or "
-                    "pass --create-if-missing to start a new session with that title.",
+                    "Use 'hermes -r' to pick interactively, 'hermes sessions list' to see "
+                    "available sessions, or pass --create-if-missing to start a new titled session.",
                     file=sys.stderr,
                 )
                 sys.exit(1)
         else:
-            # Bare -c: this terminal's breadcrumb (so side-by-side terminals
-            # each continue their own conversation), else the MRU session
-            # (also when session.terminal_continue is false).
+            # Bare -c: always continue the most recent session (current workspace
+            # first, falling back to global MRU). Never hijack -c via recycled
+            # /dev/pts/N terminal breadcrumbs from older unrelated tabs.
             if getattr(args, "create_if_missing", False):
                 # Nothing to create without a name — surface the no-op.
                 print(
@@ -1290,27 +1301,17 @@ def _resolve_continue_arg(args, *, use_tui: bool) -> None:
                     "`-c <name> --create-if-missing`",
                     file=sys.stderr,
                 )
-            try:
-                from hermes_cli.terminal_breadcrumbs import resolve_breadcrumb_session
-
-                _crumb_id = resolve_breadcrumb_session()
-            except Exception:
-                _crumb_id = None
-            if _crumb_id:
-                args.resume = _crumb_id
+            last_id = _latest_session_id(use_tui)
+            if last_id:
+                args.resume = last_id
             else:
-                # No valid breadcrumb — continue the most recent session
-                last_id = _latest_session_id(use_tui)
-                if last_id:
-                    args.resume = last_id
-                else:
-                    kind = "TUI" if use_tui else "CLI"
-                    print(
-                        f"No previous {kind} session to continue. Start a new one with "
-                        "`hermes`, or list sessions with `hermes sessions list`.",
-                        file=sys.stderr,
-                    )
-                    sys.exit(1)
+                kind = "TUI" if use_tui else "CLI"
+                print(
+                    f"No previous {kind} session to continue. Start a new one with "
+                    "`hermes`, or list sessions with `hermes sessions list`.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
 
 
 def _resolve_chat_session_args(args, use_tui: bool) -> None:
@@ -1325,9 +1326,26 @@ def _resolve_chat_session_args(args, use_tui: bool) -> None:
     """
     _apply_in_dir(args)
 
+    # Bare --resume / -r (with no session argument): open interactive arrow-key picker.
+    _resume_raw = getattr(args, "resume", None)
+    if _resume_raw is True:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            print(
+                "--resume without a session ID requires an interactive terminal; "
+                "pass a session ID, title, or 'latest'.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        from hermes_cli.session_picker import pick_session_interactive
+
+        picked = pick_session_interactive(workspace_key=_resolve_workspace_key() or "")
+        if not picked:
+            sys.exit(0)
+        args.resume = picked
+        _resume_raw = picked
+
     # --resume latest: same resolution as bare `-c`. The keyword wins over a
     # session literally titled "latest" (still reachable by ID or `-c latest`).
-    _resume_raw = getattr(args, "resume", None)
     if isinstance(_resume_raw, str) and _resume_raw.strip().lower() == "latest":
         _last_id = _latest_session_id(use_tui)
         if _last_id:
@@ -1344,9 +1362,32 @@ def _resolve_chat_session_args(args, use_tui: bool) -> None:
     import_foreign_resume(args)
 
     resume_val = getattr(args, "resume", None)
-    if resume_val:
-        # On miss keep the original so _init_agent reports "Session not found" with it.
-        args.resume = _resolve_session_by_name_or_id(resume_val) or resume_val
+    if isinstance(resume_val, str) and resume_val:
+        # Exact ID / title first; on miss try fuzzy/substring match (opening the
+        # interactive picker pre-filtered when multiple sessions match on a TTY).
+        exact = _resolve_session_by_name_or_id(resume_val)
+        if exact:
+            args.resume = exact
+        else:
+            from hermes_cli.session_picker import find_sessions_by_query, pick_session_interactive
+
+            matches = find_sessions_by_query(
+                resume_val, workspace_key=_resolve_workspace_key() or "", limit=25
+            )
+            if len(matches) == 1:
+                args.resume = matches[0].session_id
+            elif len(matches) > 1 and sys.stdin.isatty() and sys.stdout.isatty():
+                picked = pick_session_interactive(
+                    workspace_key=_resolve_workspace_key() or "",
+                    initial_query=resume_val,
+                )
+                if not picked:
+                    sys.exit(0)
+                args.resume = picked
+            elif matches:
+                args.resume = matches[0].session_id
+            else:
+                args.resume = resume_val
 
     recreate_resumed_tui_worktree(args)
 

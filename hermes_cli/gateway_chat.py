@@ -162,16 +162,7 @@ async def _resume(client, args, **params):
 
 
 async def _resume_latest(client, args):
-    """Bare ``-c``: this terminal's breadcrumb session when the owner still has it, else (and for
-    ``--resume latest``) the owner's most recent CLI session, this workspace first."""
-    from hermes_cli.terminal_breadcrumbs import read_breadcrumb
-    crumb = (read_breadcrumb() or {}).get("session_id") if getattr(args, "continue_last", None) is True else None
-    if isinstance(crumb, str) and crumb:
-        try:
-            return await _resume(client, args, session_id=crumb)
-        except GatewayClientError as exc:
-            if str(exc) not in RESUME_REFUSALS:
-                raise
+    """Bare ``-c`` or ``--resume latest``: the owner's most recent CLI session, this workspace first."""
     workspace = await asyncio.to_thread(_workspace_key, _caller_cwd(args))
     try:
         return await _resume(client, args, latest="cli", **({"workspace": workspace} if workspace else {}))

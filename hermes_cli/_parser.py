@@ -22,9 +22,9 @@ PRE_ARGPARSE_INHERITED_FLAGS: list[tuple[str, bool]] = [("--profile", True), ("-
 # snapshot lacks AND derivation regresses.
 _VALUE_FLAGS_FALLBACK: frozenset[str] = frozenset({
     "-z", "--oneshot", "-m", "--model", "--provider", "--reasoning", "-t", "--toolsets",
-    "-r", "--resume", "-s", "--skills", "--usage-file", "--in", "--cpu-profile",
+    "-s", "--skills", "--usage-file", "--in", "--cpu-profile",
 })
-_OPTIONAL_VALUE_FLAGS_FALLBACK: frozenset[str] = frozenset({"-c", "--continue"})
+_OPTIONAL_VALUE_FLAGS_FALLBACK: frozenset[str] = frozenset({"-c", "--continue", "-r", "--resume"})
 
 
 def _cfg_path() -> str:
@@ -178,9 +178,9 @@ def _add_top_level_flags(parser: argparse.ArgumentParser) -> None:
         "(or per-model under agent.reasoning_overrides)."))
     add("-t", "--toolsets", default=None,
         help="Comma-separated toolsets to enable for this invocation. Applies to -z/--oneshot and --tui.")
-    add("--resume", "-r", metavar="SESSION", default=None, help=(
-        "Resume a previous session by ID or title, or pass 'latest' for "
-        "the most recent session (workspace-scoped, like -c with no name)"))
+    add("--resume", "-r", nargs="?", const=True, metavar="SESSION", default=None, help=(
+        "Resume a previous session (opens an interactive arrow-key session picker "
+        "when given with no argument, or pass a session ID, title/search, or 'latest')"))
     add("--no-restore-cwd", action="store_true", default=False,
         help="Don't cd into a resumed session's recorded working directory.")
     add("--in", dest="in_dir", metavar="DIR", default=None, help=(
@@ -277,9 +277,9 @@ def _build_chat_parser(subparsers) -> argparse.ArgumentParser:
     add("--format", choices=["text", "stream-json"], default="text", dest="output_format", help=(
         "Output format for single-query mode (-q). 'text' prints the final response as plain text (default). "
         "'stream-json' emits newline-delimited JSON events (JSONL), implies --quiet, and cannot be combined with --tui."))
-    add("--resume", "-r", metavar="SESSION_ID", default=SUPPRESS, help=(
-        "Resume a previous session by ID (shown on exit), or 'latest' "
-        "for the most recent session"))
+    add("--resume", "-r", nargs="?", const=True, metavar="SESSION_ID", default=SUPPRESS, help=(
+        "Resume a previous session (opens an interactive arrow-key session picker "
+        "when given with no argument, or pass a session ID, title/search, or 'latest')"))
     add("--no-restore-cwd", action="store_true", default=SUPPRESS,
         help="Don't cd into a resumed session's recorded working directory.")
     add("--in", dest="in_dir", metavar="DIR", default=SUPPRESS, help=(

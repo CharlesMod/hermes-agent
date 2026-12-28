@@ -13,6 +13,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -650,17 +651,27 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
         if len(target) >= 2 and target[0] + target[-1] in {"<>", "[]", '""', "''"}:
             target = target[1:-1].strip()
         if not target:
-            _cp(f"  {_t('resume.usage')}")
-            if self._show_recent_sessions(reason="resume"):
-                # Arm a one-shot bare-number selection; must be the same list the table showed
-                # and the numbered branch resolves (all use _list_recent_sessions(limit=10)).
-                # Arm a one-shot pending-resume selection so the user can type just the number (`3`) on the
-                # next line instead of having to retype `/resume 3`. The list here must match the one shown
-                # by _show_recent_sessions and used for index resolution below — all three go through
-                # _list_recent_sessions(limit=10). See #34584.
-                self._pending_resume_sessions = self._list_recent_sessions(limit=10)
-                return
-            return _cp(f"  {_t('resume.tip_find_sessions')}")
+            if sys.stdin.isatty() and sys.stdout.isatty():
+                try:
+                    from hermes_cli.main import _resolve_workspace_key
+                    from hermes_cli.session_picker import pick_session_from_live_cli
+
+                    picked = pick_session_from_live_cli(
+                        self,
+                        workspace_key=_resolve_workspace_key() or "",
+                        current_session_id=str(getattr(self, "session_id", "") or ""),
+                    )
+                    if not picked:
+                        return
+                    target = picked
+                except Exception:
+                    target = ""
+            if not target:
+                _cp(f"  {_t('resume.usage')}")
+                if self._show_recent_sessions(reason="resume"):
+                    self._pending_resume_sessions = self._list_recent_sessions(limit=10)
+                    return
+                return _cp(f"  {_t('resume.tip_find_sessions')}")
         # Any explicit /resume <target> supersedes a previously-armed bare numbered prompt.
         self._pending_resume_sessions = None
         if not self._session_db:
