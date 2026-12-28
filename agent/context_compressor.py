@@ -8,6 +8,7 @@ import json
 import logging
 import sqlite3
 import re
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -3581,7 +3582,27 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         messages[1:1] = typed_turns
         messages[-1]["content"] += self._summary_language_anchor(turns_to_summarize) if has_user_turn else ""
         try:
-            content = self._call_summary_llm(messages, prompt_started_at, data_use_requirement(turns_to_summarize))
+            content = None
+            _hive_accel = sys.modules.get("hive_compaction_accelerator")
+            if _hive_accel is not None and callable(getattr(_hive_accel, "try_parallel_compact", None)):
+                try:
+                    _accel_records = records if getattr(self, "tail_mode", "lean") == "lean" else self._serialize_records_for_summary(turns_to_summarize)
+                    content = _hive_accel.try_parallel_compact(
+                        compressor=self,
+                        turns=turns_to_summarize,
+                        records=_accel_records,
+                        previous_summary=self._previous_summary,
+                        summary_budget=summary_budget,
+                        focus_topic=focus_topic,
+                        memory_context=memory_context,
+                        has_user_turn=has_user_turn,
+                        prompt_started_at=prompt_started_at,
+                    )
+                except Exception as _accel_exc:
+                    logger.warning("Hive parallel compaction accelerator skipped (%s); using standard path", _accel_exc)
+                    content = None
+            if not content:
+                content = self._call_summary_llm(messages, prompt_started_at, data_use_requirement(turns_to_summarize))
             # Strip <think> blocks: they would be stored, injected, and compounded on every iterative update.
             from agent.agent_runtime_helpers import strip_think_blocks
             content = strip_think_blocks(None, content).strip() or content
