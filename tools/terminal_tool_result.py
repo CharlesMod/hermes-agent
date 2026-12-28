@@ -12,6 +12,7 @@ import signal
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
+from agent.verification_evidence import record_terminal_result, terminal_check_baseline
 
 from terminal_backends.credential_files import to_agent_visible_cache_path
 from tools.user_device.routes import current_machine_shell
@@ -220,7 +221,6 @@ def _redact_spill_file(path, total_chars, command) -> list[tuple[str, Any]]:
 def verification_baseline(command: str, cwd: Optional[str]) -> Any:
     """The workspace revision before a foreground command runs, for ``_verification_evidence``."""
     with _quiet("verification baseline"):
-        from agent.verification_evidence import terminal_check_baseline
         return terminal_check_baseline(command=command, cwd=cwd)
     return None
 
@@ -228,7 +228,6 @@ def verification_baseline(command: str, cwd: Optional[str]) -> Any:
 def _verification_evidence(command, cwd, session_id, returncode, output, pipeline_status=None,
                            baseline=None) -> Optional[dict]:
     with _quiet("verification evidence recording"):
-        from agent.verification_evidence import record_terminal_result
         evidence = record_terminal_result(command=command, cwd=cwd, session_id=session_id,
                                           exit_code=returncode, output=output,
                                           pipeline_status=pipeline_status, baseline=baseline)

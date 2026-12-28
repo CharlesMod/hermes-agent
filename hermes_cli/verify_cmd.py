@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 def run_verify_command(args) -> int:
@@ -82,12 +85,14 @@ def _merge_project_facts_commands(root: Path, recipe) -> None:
 
 
 def _evidence_baseline(root: Path):
-    """The workspace revision before the run, so a pass is pinned to what it checked. Fail-silent."""
+    """The workspace revision before the run, so a pass is pinned to what it checked. Fail-silent
+    like the recording itself: a ledger problem must never change the CLI's exit code or output."""
     try:
         from agent.verification_evidence import verify_check_baseline
 
         return verify_check_baseline(root=root)
     except Exception:
+        logger.debug("verification baseline read failed", exc_info=True)
         return None
 
 

@@ -1589,11 +1589,8 @@ def _run_foreground(
                 mounted_host=getattr(env, "host_cwd", None) or plan.host_cwd,
                 env=env,
             )
-            # bounded_capture: model-facing output keeps a head/tail window
-            # while streaming so a verbose command can't OOM the gateway;
-            # internal env.execute() consumers stay unbounded.
-            # Read before the run so a pass can be pinned to the content the check read.
-            check_baseline = verification_baseline(command, command_cwd)
+            # bounded_capture: the model's output keeps a head/tail window while streaming (no gateway OOM); internal env.execute() consumers stay unbounded.
+            check_baseline = verification_baseline(command, command_cwd)  # before the run: a pass pins only what it read
             # Only the session's inherited cwd may fall back (the result tells the model); a
             # ``workdir`` the model named is refused, or a typo would run ``rm -f ./*`` a level up.
             result = env.execute(
