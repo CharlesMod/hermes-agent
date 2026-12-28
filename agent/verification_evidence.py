@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
 from typing import Any, Optional
 
+from hermes_cli._subprocess_compat import bounded_probe_run, workspace_git
 from hermes_constants import get_hermes_home
 from utils.path_containment import is_within
 
@@ -35,6 +36,13 @@ _VERIFY_SCHEMA_VERSION = 2
 _REVISION_TIMEOUT_S = 5.0
 _MAX_REVISION_CONTENT_BYTES = 32 * 1024 * 1024
 _REVISION_READ_CHUNK = 1024 * 1024
+# Attributes under which git compares worktree bytes with the index blob only after converting them
+# (line endings, clean/smudge filters, ``$Id$`` expansion, encodings); ``text`` first.
+_CONVERSION_ATTRS = ("text", "eol", "filter", "ident", "working-tree-encoding")
+# Where conversions are possible, a workspace with more tracked files than this is not classified file
+# by file (``git check-attr`` would cost more than the status it guards): it gets no revision.
+_MAX_CONVERSION_SCAN_PATHS = 5000
+_MAX_ATTRIBUTES_FILE_BYTES = 1024 * 1024
 # Submodules and embedded clones are hashed as their own workspaces, this many levels deep.
 _MAX_REVISION_DEPTH = 4
 # ``changed_paths`` is a display list bounded to this many entries; ``uncovered_edit`` records
@@ -645,6 +653,115 @@ def _worktree_entry(path: Path, budget: list[int], algo: str) -> Optional[bytes]
     return (b"100755 " if info.st_mode & stat.S_IXUSR else b"100644 ") + blob.hexdigest().encode()
 
 
+def _converts(values: dict[str, str], autocrlf: bool) -> bool:
+    """Whether git converts a file's bytes between worktree and index, given its
+    :data:`_CONVERSION_ATTRS` (``check-attr`` values; a missing one counts as set)."""
+    if any(values.get(name, "set") not in ("unspecified", "unset") for name in _CONVERSION_ATTRS[1:]):
+        return True
+    text = values.get("text", "set")
+    return text != "unset" and (text != "unspecified" or autocrlf)
+
+
+def _sets_conversion(path: Path) -> bool:
+    """Whether a gitattributes file can switch a :data:`_CONVERSION_ATTRS` attribute (or the old
+    ``crlf``) on for some path, macros included; an unreadable or oversized file counts as yes."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(_MAX_ATTRIBUTES_FILE_BYTES + 1)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if len(data) > _MAX_ATTRIBUTES_FILE_BYTES:
+        return True
+    for line in data.decode("utf-8", "replace").splitlines():
+        words = line.split()
+        if words and not words[0].startswith("#") and any(
+                word[0] not in "-!" and word.split("=", 1)[0] in (*_CONVERSION_ATTRS, "crlf") for word in words[1:]):
+            return True
+    return False
+
+
+def _attribute_files(git: str, env: dict[str, str], attributes_file: bytes) -> list[Path]:
+    """The gitattributes files git reads for every workspace: the global one (``core.attributesFile``,
+    else the XDG default) and the system one."""
+    home = Path(env.get("HOME") or Path.home())
+    xdg = Path(env["XDG_CONFIG_HOME"]) if env.get("XDG_CONFIG_HOME") else home / ".config"
+    global_file = (Path(os.fsdecode(attributes_file)).expanduser() if attributes_file
+                   else xdg / "git" / "attributes")
+    prefixes = Path(git).resolve().parents  # ``<prefix>/bin/git``; Git for Windows nests one deeper
+    system = {Path("/etc"), *(prefixes[i] / "etc" for i in (1, 2) if i < len(prefixes))}
+    return [global_file, *(d / "gitattributes" for d in system)]
+
+
+def _converted_paths(
+    root: Path, base: list[str], env: dict[str, str], regular: list[bytes], attribute_files: list[Path],
+) -> Optional[list[bytes]]:
+    """The ``regular`` index files git converts on their way between worktree and index
+    (``core.autocrlf``, or a :data:`_CONVERSION_ATTRS` attribute from any of ``attribute_files``, the
+    workspace's own, or the global and system gitattributes). Without any such setting this costs one
+    ``git config`` and a few small reads. ``None`` when git cannot say, or when conversions are
+    possible in a workspace of more than :data:`_MAX_CONVERSION_SCAN_PATHS` tracked files, which
+    is not classified file by file (``git check-attr`` would cost more than the status it guards)."""
+    if not regular:
+        return []
+    config = bounded_probe_run([*base, "config", "-z", "--get-regexp", r"^core\.(autocrlf|attributesfile)$"],
+                               timeout=_REVISION_TIMEOUT_S, env=env, text=False)
+    if config is None or config.returncode not in (0, 1):  # 1 = neither is set
+        return None
+    settings = {key: value for key, _, value in (item.partition(b"\n") for item in config.stdout.split(b"\0"))}
+    autocrlf = settings.get(b"core.autocrlf", b"").strip().lower() in (b"true", b"yes", b"on", b"1", b"input")
+    outside = _attribute_files(base[0], env, settings.get(b"core.attributesfile", b""))
+    if not autocrlf and not any(map(_sets_conversion, [*attribute_files, *outside])):
+        return []
+    if len(regular) > _MAX_CONVERSION_SCAN_PATHS:
+        return None
+    names = [rel.decode("utf-8", "surrogateescape") for rel in regular]
+    # Text mode with surrogateescape hands git each path's own bytes; a path the decoding or newline
+    # translation altered comes back under another name and fails the key check below.
+    attrs = bounded_probe_run([*base, "check-attr", "-z", "--stdin", *_CONVERSION_ATTRS],
+                              timeout=_REVISION_TIMEOUT_S, env=env, input="\0".join(names),
+                              errors="surrogateescape")
+    if attrs is None or attrs.returncode != 0:
+        return None
+    fields = attrs.stdout.split("\0")  # ``<path> NUL <attribute> NUL <value> NUL`` per pair
+    if len(fields) != 3 * len(names) * len(_CONVERSION_ATTRS) + 1:
+        return None
+    values: dict[str, dict[str, str]] = {}
+    for i in range(0, len(fields) - 1, 3):
+        values.setdefault(fields[i], {})[fields[i + 1]] = fields[i + 2]
+    if values.keys() != set(names):
+        return None
+    return [rel for rel, name in zip(regular, names) if _converts(values[name], autocrlf)]
+
+
+def _unvouched_index_paths(
+    root: Path, base: list[str], env: dict[str, str], regular: list[bytes], flagged: list[bytes],
+    attribute_files: list[Path], budget: list[int],
+) -> Optional[list[bytes]]:
+    """Index entries whose blob id cannot stand for their current bytes, so the revision hashes them
+    from the worktree: ``flagged`` ones (skip-worktree or assume-unchanged, which status never
+    reads) and the regular files git converts (:func:`_converted_paths`). Status compares a
+    converted file only after converting it, so a change that keeps its normalised text and size
+    (a CR moved to another line) leaves it listed as clean with its blob unchanged. ``None`` when
+    those files cannot be identified or their sizes alone exceed the byte budget (judged from
+    ``lstat`` before anything is read)."""
+    converted = _converted_paths(root, base, env, regular, attribute_files)
+    if converted is None:
+        return None
+    paths, total = flagged + converted, 0
+    for rel in paths:
+        try:
+            total += os.lstat(root / os.fsdecode(rel)).st_size
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        if total > budget[0]:
+            return None
+    return paths
+
+
 def workspace_revision(root: str | Path) -> Optional[str]:
     """Content identity of a git workspace: every path the index lists, with each path git reports
     as changed (against the index or ``HEAD``) or untracked (ignored paths excluded, changed
@@ -660,8 +777,6 @@ def workspace_revision(root: str | Path) -> Optional[str]:
 
 
 def _workspace_digest(root: Path, budget: list[int], *, depth: int) -> Optional[str]:
-    from hermes_cli._subprocess_compat import bounded_probe_run, workspace_git
-
     guarded = workspace_git(root)
     if guarded is None:
         return None
@@ -672,26 +787,50 @@ def _workspace_digest(root: Path, budget: list[int], *, depth: int) -> Optional[
     def run(*args: str):
         return bounded_probe_run([*base, *args], timeout=_REVISION_TIMEOUT_S, env=env, text=False)
 
-    top = run("rev-parse", "--show-toplevel", "--show-object-format")
-    # The index lists every tracked path; status names each path whose worktree bytes differ from
-    # it or from HEAD, and each of those is replaced by its current bytes below. Submodule ignore
-    # settings would hide a changed submodule from the status listing.
-    index = run("ls-files", "-s", "-z")
-    status = run("status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none")
-    if (top is None or index is None or status is None or top.returncode != 0
-            or index.returncode != 0 or status.returncode != 0):
+    top = run("rev-parse", "--show-object-format", "--git-path", "info/attributes", "--show-toplevel")
+    # The index lists every tracked path (``-v`` tags each entry); status names each path whose
+    # worktree bytes differ from it or from HEAD, and each of those is replaced by its current
+    # bytes below. Submodule ignore settings would hide a changed submodule from the status listing.
+    index = run("ls-files", "-s", "-v", "-z")
+    if top is None or index is None or top.returncode != 0 or index.returncode != 0:
         return None
-    toplevel_raw, _, algo_raw = top.stdout.rstrip(b"\n").rpartition(b"\n")
-    toplevel = Path(os.fsdecode(toplevel_raw))  # porcelain and ls-files paths are relative to it
-    algo = algo_raw.decode("ascii", "replace")
+    answers = top.stdout.rstrip(b"\n").split(b"\n")
+    if len(answers) != 3:
+        return None  # a path holding a newline cannot be told apart from the next answer
+    algo, info_attributes = answers[0].decode("ascii", "replace"), root / os.fsdecode(answers[1])
+    toplevel = Path(os.fsdecode(answers[2]))  # porcelain paths are relative to it
     if algo not in ("sha1", "sha256") or (depth and toplevel.resolve() != root.resolve()):
         return None  # an unknown object format, or a nested path that is not its own top level
     entries: dict[bytes, bytes] = {}
+    flagged: list[bytes] = []
+    regular: list[bytes] = []
     for line in index.stdout.split(b"\0"):
         meta, _, rel = line.partition(b"\t")
-        if rel:
-            entries[rel] = meta[:-2]  # ``<mode> <blob id> <stage>``: drop the stage digit
-    for rel in _status_paths([r for r in status.stdout.split(b"\0") if r]):
+        if rel:  # ``<tag> <mode> <blob id> <stage>``, relative to ``root`` like ``check-attr``
+            tag, _, staged = meta.partition(b" ")
+            entries[rel] = staged[:-2]  # drop the stage digit
+            if staged.startswith((b"100644 ", b"100755 ")):
+                (regular if tag == b"H" else flagged).append(rel)
+    status = run("status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none")
+    if status is None or status.returncode != 0:
+        return None
+    records = [r for r in status.stdout.split(b"\0") if r]
+    attribute_files = [info_attributes]
+    attribute_files += [root / os.fsdecode(rel) for rel in entries if rel.rsplit(b"/", 1)[-1] == b".gitattributes"]
+    attribute_files += [toplevel / os.fsdecode(r[2:]) for r in records
+                        if r.startswith(b"? ") and r.rsplit(b"/", 1)[-1] == b".gitattributes"]
+    unvouched = _unvouched_index_paths(root, base, env, regular, flagged, attribute_files, budget)
+    if unvouched is None:
+        return None
+    for rel in unvouched:
+        entry = _worktree_entry(root / os.fsdecode(rel), budget, algo)
+        if entry is None:
+            return None
+        if entry:
+            entries[rel] = entry
+        else:
+            entries.pop(rel, None)
+    for rel in _status_paths(records):
         path = toplevel / os.fsdecode(rel)
         if path.is_dir() and not path.is_symlink():
             # A submodule or embedded clone: hash its own content instead of trusting the
@@ -756,8 +895,6 @@ def _git_reports_changes(repo: Path, rels: list[Path]) -> bool:
     """Whether ``git status`` in ``repo`` would report a change to each of ``rels``: not ignored,
     and not an index entry flagged skip-worktree or assume-unchanged (status omits both). A git
     refusal or error counts as not reported."""
-    from hermes_cli._subprocess_compat import bounded_probe_run, workspace_git
-
     guarded = workspace_git(repo)
     if guarded is None:
         return False

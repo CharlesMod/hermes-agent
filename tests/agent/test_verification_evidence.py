@@ -633,6 +633,12 @@ def _git(root: Path, *args: str) -> None:
                     "-c", "protocol.file.allow=always", *args], check=True, capture_output=True)
 
 
+def _git_out(root: Path, *args: str) -> str:
+    import subprocess
+
+    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout
+
+
 def _status(root: Path) -> str:
     return verification_status(session_id="s", cwd=root)["status"]
 
@@ -879,6 +885,93 @@ def test_submodule_ignore_settings_cannot_hide_a_changed_submodule(tmp_path, mon
     assert _status(root) == "stale"
     (root / "sub" / "lib.py").write_text("X = 1\n")
     assert _status(root) == "passed"
+
+
+@pytest.mark.parametrize("conversion", [
+    ("config", "core.autocrlf", "true"), ("config", "core.autocrlf", "input"),
+    ("attributes", "* text=auto\n"), ("attributes", "*.py text eol=lf\n"), ("info", "*.py text\n"),
+])
+def test_line_endings_git_normalises_away_still_change_the_revision(tmp_path, monkeypatch, conversion):
+    """Status compares a converted file only after converting it, so moving a CR between lines (same
+    size, same normalised text) leaves the file clean with its blob unchanged, yet a check reading
+    raw bytes sees it. Identical bytes still reuse the pass, and committing them still keeps it."""
+    root = _git_python_project(tmp_path, monkeypatch)
+    app = root / "app.py"
+    if conversion[0] == "config":
+        _git(root, "config", conversion[1], conversion[2])
+    elif conversion[0] == "info":
+        (root / ".git" / "info").mkdir(exist_ok=True)
+        (root / ".git" / "info" / "attributes").write_text(conversion[1])
+    else:
+        (root / ".gitattributes").write_text(conversion[1])
+    app.write_bytes(b"VALUE = 1\nX = 2\r\n")
+    _git(root, "add", ".")
+    _git(root, "commit", "-qm", "checked-in with one CRLF line")
+    _passing_check(root)
+    app.write_bytes(b"VALUE = 1\r\nX = 2\n")  # a terminal rewrite: no file-tool marker
+    assert _git_out(root, "status", "--porcelain") == ""
+    assert _status(root) == "stale"
+    app.write_bytes(b"VALUE = 1\nX = 2\r\n")
+    assert _status(root) == "passed"
+    _tool_write(root, app, "VALUE = 2\n")
+    _passing_check(root)
+    _tool_write(root, app, "VALUE = 2\n")  # identical bytes
+    assert _status(root) == "passed"
+    _git(root, "commit", "-qam", "checked")
+    assert _status(root) == "passed"
+
+
+@pytest.mark.parametrize("flag", ["skip-worktree", "assume-unchanged"])
+def test_terminal_edit_git_status_never_reads_changes_the_revision(tmp_path, monkeypatch, flag):
+    """Status never looks at the bytes of a skip-worktree or assume-unchanged entry, so a terminal
+    edit to one (no file-tool marker) must still move the revision."""
+    root = _git_python_project(tmp_path, monkeypatch)
+    app = root / "app.py"
+    _passing_check(root)
+    _git(root, "update-index", f"--{flag}", "app.py")
+    assert _status(root) == "passed"  # the flag alone changes no bytes
+    app.write_text("VALUE = 2\n")
+    assert _git_out(root, "status", "--porcelain") == ""
+    assert _status(root) == "stale"
+    app.write_text("VALUE = 1\n")
+    assert _status(root) == "passed"
+
+
+@pytest.mark.parametrize("attributes", [None, "*.png binary\n# text eol=lf\n", "* text=auto\n"])
+def test_conversion_classification_runs_only_where_a_conversion_is_possible(tmp_path, monkeypatch, attributes):
+    """``git check-attr`` costs a pass over every tracked path: it runs only when some gitattributes
+    file (or core.autocrlf) can switch a conversion on. Converted files count against the byte
+    budget, and a workspace above the classification cap gets no revision instead (stale)."""
+    import agent.verification_evidence as ve
+
+    root = _git_python_project(tmp_path, monkeypatch)
+    if attributes:
+        (root / ".gitattributes").write_text(attributes)
+        _git(root, "add", ".gitattributes")
+        _git(root, "commit", "-qm", "attributes")
+    real = ve.bounded_probe_run
+    seen: list[str] = []
+
+    def spy(argv, **kwargs):
+        seen.append(next(a for a in argv[4:] if not a.startswith("-")))
+        return real(argv, **kwargs)
+
+    monkeypatch.setattr(ve, "bounded_probe_run", spy)
+    _passing_check(root)
+    assert ("check-attr" in seen) == (attributes == "* text=auto\n")
+    if attributes != "* text=auto\n":
+        return
+    seen.clear()
+    opened: list[Path] = []
+    real_entry = ve._worktree_entry
+    monkeypatch.setattr(ve, "_worktree_entry", lambda path, *a: opened.append(path) or real_entry(path, *a))
+    monkeypatch.setattr(ve, "_MAX_REVISION_CONTENT_BYTES", 8)
+    assert _status(root) == "stale" and "check-attr" in seen and opened == []  # decided from sizes alone
+    monkeypatch.setattr(ve, "_MAX_REVISION_CONTENT_BYTES", 32 * 1024 * 1024)
+    assert _status(root) == "passed"
+    seen.clear()
+    monkeypatch.setattr(ve, "_MAX_CONVERSION_SCAN_PATHS", 1)
+    assert _status(root) == "stale" and "check-attr" not in seen
 
 
 def _legacy_verify_receipt(root: Path, tmp_path: Path) -> None:
