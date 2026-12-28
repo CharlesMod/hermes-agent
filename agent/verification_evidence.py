@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from hermes_cli._subprocess_compat import bounded_probe_run, workspace_git
+from hermes_cli.sqlite_util import add_column_if_missing, open_db, transaction
 from hermes_constants import get_hermes_home
 from utils.path_containment import is_within
 
@@ -174,22 +175,16 @@ def _ledger_enabled() -> bool:
 
 
 def _connect() -> sqlite3.Connection:
-    from hermes_cli.sqlite_util import open_db
-
     return open_db(_db_path(), db_label="verification_evidence.db", initialize=_ensure_schema)
 
 
 def _transaction():
-    from hermes_cli.sqlite_util import transaction
-
     return transaction(_connect())
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     for ddl in _SCHEMA_DDL:
         conn.execute(ddl)
-    from hermes_cli.sqlite_util import add_column_if_missing
-
     columns = {row[1] for row in conn.execute("PRAGMA table_info(verification_events)")}
     if "revision" not in columns:
         add_column_if_missing(conn, "verification_events", "revision", "revision TEXT")
