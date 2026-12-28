@@ -120,6 +120,7 @@ class PluginAdapter(BasePlatformAdapter):
     """The gateway's side of a plugin transport. Hermes builds it; plugins implement `PlatformAdapter`."""
 
     _token: str | None = None  # the declared account's digest, never the credential itself
+    transport_closed = False  # disconnected for good: a reconnect builds a new adapter
     opus_voice = False  # ``PlatformTraits.opus_voice``: voice notes are converted before the transport gets them
 
     def __init__(self, config: PlatformConfig, platform: Platform, transport: PlatformAdapter,
@@ -151,6 +152,7 @@ class PluginAdapter(BasePlatformAdapter):
 
     async def _connect_transport(self, is_reconnect: bool) -> bool:
         connection = self._connection = object()
+        self.transport_closed = False
         owner_scope = _owner_scope()
 
         async def dispatch(message: Inbound) -> None:
@@ -209,6 +211,7 @@ class PluginAdapter(BasePlatformAdapter):
         try:
             await self.transport.disconnect()
         finally:
+            self.transport_closed = True
             self._release_platform_lock()
             self._mark_disconnected()
 

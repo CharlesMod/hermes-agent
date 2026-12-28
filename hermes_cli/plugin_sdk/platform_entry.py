@@ -121,6 +121,7 @@ def platform_entry(
     env: Mapping[str, str], allowlist_suppresses_pairing: bool, send_policy: object, traits: object,
     install_hint: str, dashboard: object, env_value_rules: Mapping[str, Sequence[Any]],
     env_enable_credentials: Sequence[str], shared_env_prefixes: Sequence[str], policy_matching: Mapping[str, bool],
+    hand_over: Callable[[object], None],
 ) -> tuple[AdapterFactory, dict[str, Any]]:
     """The adapter factory and the remaining entry fields. ``callbacks`` holds only what the plugin declared;
     in ``plugins.isolation: host`` each one runs beside the plugin, the records arrive as mappings and the tuples
@@ -169,6 +170,6 @@ def platform_entry(
 
     factory = AdapterFactory(
         name, lambda config: create(platform_settings(config)), cards, access_policy, streaming_voice,
-        policy_env, attributes, digest,
+        policy_env, attributes, digest, hand_over,
     )
     return factory, fields

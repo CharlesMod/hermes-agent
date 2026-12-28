@@ -83,10 +83,13 @@ class Activation:
         self.services = bind_services(ctx, is_disposed=self._is_disposed)
 
     def _is_disposed(self) -> bool:
-        return self._disposed
+        """Unloaded, and Hermes uses nothing any more that was built with these services. (In the plugin host an
+        unload alone ends them: there Hermes holds proxies, which the host releases.)"""
+        in_use = getattr(self.ctx, "_handed_over_in_use", None)
+        return self._disposed and not (in_use is not None and in_use())
 
     def _check_active(self) -> None:
-        if self._disposed:
+        if self._is_disposed():
             raise RuntimeError(DISPOSED_ERROR)
 
     def dispose(self) -> None:
@@ -436,6 +439,8 @@ class Activation:
             seen = {identity(provider) for provider in declaration.providers}
             for factory in (*declaration.provider_factories, *declaration.speech_factories):
                 provider = factory(self.services)
+                if (hand_over := getattr(self.ctx, "_hand_over", None)) is not None:
+                    hand_over(provider)
                 if factory in declaration.speech_factories and not isinstance(provider, (TTSProvider, TranscriptionProvider)):
                     raise TypeError("Expected a TTSProvider or TranscriptionProvider")
                 key = identity(provider)

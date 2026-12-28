@@ -417,8 +417,12 @@ class AdapterFactory:
     policy_env: PolicyEnv = PolicyEnv()
     traits: Mapping[str, object] = field(default_factory=_empty, hash=False)
     credential_digest: Callable[["PlatformConfig"], str | None] | None = None
+    hand_over: Callable[[object], None] | None = None  # told each adapter Hermes now holds
 
     def __call__(self, config: "PlatformConfig") -> "BasePlatformAdapter":
         from gateway.platforms.plugin import build_adapter
 
-        return build_adapter(self, config)
+        adapter = build_adapter(self, config)
+        if self.hand_over is not None:
+            self.hand_over(adapter)
+        return adapter

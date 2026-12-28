@@ -1701,12 +1701,12 @@ def _select_context_engine(_agent_cfg):
         except Exception:
             _candidate = None
         if _candidate is not None and _candidate.name == _engine_name:
-            # The plugin system holds ONE shared instance; each agent gets its own so a child's
-            # update_model() can't mutate the parent's (#42449). clone_for_agent() defaults to
-            # deepcopy; engines with uncopyable state (locks, DB conns) override it. A failure
-            # falls back to the built-in compressor with an ACCURATE message, not "not found".
+            # The plugin system holds ONE shared instance; each agent gets its own so a child's update_model() can't
+            # mutate the parent's (#42449). A failed copy (uncopyable state) falls back to the built-in compressor.
+            # The copy uses its plugin's services, which last as long as the original: keep that.
             try:
                 _selected_engine = _candidate.clone_for_agent()
+                _selected_engine._hermes_provider = _candidate
             except Exception as _copy_err:
                 _copy_failed = True
                 _ra().logger.warning(

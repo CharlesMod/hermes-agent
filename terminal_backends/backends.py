@@ -261,6 +261,7 @@ def _stamp_plugin_env(env_obj, provider, cwd):
     # backends without class-name sniffing. Test doubles may reject attributes.
     try:
         env_obj._hermes_backend_name = provider.name.strip().lower()
+        env_obj._hermes_provider = provider  # an open sandbox keeps the services its plugin gave the provider
     except AttributeError:
         pass
     _stamp_sandbox_home(env_obj, provider, cwd)

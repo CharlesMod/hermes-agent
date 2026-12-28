@@ -9,8 +9,10 @@ a patch on ``hermes_cli.plugins.<name>`` reaches ctx methods as it did when the 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
+import weakref
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping, Optional, Sequence
@@ -82,12 +84,36 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         self._load_abandoned = False
         self._on_abandon: Callable[[], None] | None = None  # tells the plugin host, which runs a hosted load
         self._staged: list[PluginRegistration] = []  # this load's staged registrations, published if it succeeds
+        self._handed_over: list[weakref.ref[Any]] = []
 
     def _abandon_load(self) -> None:
         """Mark this load as timed out; every later ``register_*``/``subscribe``/``on_unload`` is ignored."""
         self._load_abandoned = True
         if self._on_abandon is not None:
             self._on_abandon()
+
+    def _hand_over(self, obj: Any) -> None:
+        """Hermes may go on using *obj* after a reload replaced this load, so its services must still work."""
+        with contextlib.suppress(TypeError):  # takes no weak reference: its services end with the load
+            self._handed_over.append(weakref.ref(obj))
+
+    def _handed_over_in_use(self) -> bool:
+        """Whether Hermes still uses something this unloaded load handed over: a chat adapter until it is
+        disconnected, which disabling the plugin does; a provider only while the plugin itself stays loaded."""
+        held = [obj for ref in self._handed_over if (obj := ref()) is not None]
+        closed = [getattr(obj, "transport_closed", None) for obj in held]  # None: not a chat adapter
+        if False in closed:
+            return True
+        if None not in closed:
+            return False
+        lock = self._manager._discovery_lock
+        if not lock.acquire(blocking=False):
+            return True  # a reload is still running: nothing has replaced or removed this load yet
+        try:
+            loaded = self._manager._plugins.get(self.plugin_id)
+            return loaded is not None and loaded.enabled
+        finally:
+            lock.release()
 
     @property
     def plugin_id(self) -> str:
@@ -972,7 +998,7 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         (``hermes_cli.plugin_sdk.platform_entry``)."""
         from hermes_cli.plugin_sdk.platform_entry import platform_entry, required_env_names
 
-        factory, fields = platform_entry(name, label, create, **declared)
+        factory, fields = platform_entry(name, label, create, hand_over=self._hand_over, **declared)
         fields["required_env"] = required_env_names(self.manifest, required_env)
         return self.register_platform(name, label, factory, available, **fields)
 
